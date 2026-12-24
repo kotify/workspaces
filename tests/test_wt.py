@@ -487,13 +487,16 @@ def test_oneshot_is_done_when_it_exits(process: dict[str, Any], outcome: str):
 
 IPCS = """\
 IPC status from <running system> as of Thu Dec 24 18:43:48 EET 2026
-T     ID     KEY        MODE       OWNER    GROUP  CREATOR   CGROUP NATTCH  SEGSZ  CPID  LPID   ATIME    DTIME    CTIME
+T     ID     KEY        MODE       OWNER    GROUP NATTCH  SEGSZ  CPID  LPID
 Shared Memory:
-m 1 0x2cd6ab65 --rw------- me staff me staff 0 56 100 41697 14:13:04 14:13:04 7:53:28
-m 2 0x2cd6ab66 --rw------- me staff me staff 6 56 100 41697 14:13:04 14:13:04 7:53:28
-m 3 0x2cd6ab67 --rw------- me staff me staff 0 56 200 0 no-entry no-entry 7:53:28
-m 4 0x2cd6ab68 --rw------- me staff me staff 0 4096 100 0 no-entry no-entry 7:53:28
-m 5 0x2cd6ab69 --rw------- you staff you staff 0 56 100 0 no-entry no-entry 7:53:28
+m 1 0x2cd6ab65 --rw------- me staff 0 56 100 41697
+m 2 0x2cd6ab66 --rw------- me staff 6 56 100 41697
+m 3 0x2cd6ab67 --rw------- me staff 0 56 200 0
+m 4 0x2cd6ab68 --rw------- me staff 0 4096 100 0
+m 5 0x2cd6ab69 --rw------- you staff 0 56 100 0
+m 6 0x2cd6ab70 --rw-rw-rw- me staff 0 56 100 0
+m 7 0x2cd6ab71 --rw------- me staff 0 56 100 200
+m 8 0x2cd6ab72 --rw------- me Domain Users 0 56 100 0
 """
 
 
@@ -515,7 +518,7 @@ def test_free_shared_memory_removes_only_what_dead_postgres_servers_left(
 
     wt.free_shared_memory()
 
-    assert removed == ["1"]
+    assert removed == ["1", "8"]
 
 
 def up(
@@ -552,8 +555,9 @@ def up(
         argparse.Namespace(
             repo=tmp_path / "app",
             directory=Path(record.path),
-            first="db",
-            rest=[],
+            first=record.name,
+            rest=["db"],
+            argv=["up", record.name, "--only", "db"],
             only=True,
             timeout=300,
             json=True,
@@ -624,13 +628,87 @@ def test_up_keeps_waiting_for_a_server_that_does_not_answer(
         up(monkeypatch, tmp_path, wt.StackUnreachable("EOF"))
 
 
-def test_containing_finds_the_innermost_worktree(tmp_path: Path):
-    outer = record_at(tmp_path)
-    inner = record_at(tmp_path, name="inner", path=f"{outer.path}/lib-wt/inner")
-    state = wt.State(worktrees={r.path: r for r in (outer, inner)}, repos={})
+@pytest.mark.parametrize(
+    ("line", "name", "named"),
+    [
+        ("up", None, []),
+        ("up feat-x", "feat-x", []),
+        ("up feat-x web", "feat-x", ["web"]),
+        ("up feat-x -- web", "feat-x", ["web"]),
+        ("up web", "web", []),
+        ("up -- web", None, ["web"]),
+        ("up --only -- web db", None, ["web", "db"]),
+        ("up --timeout 5 -- web", None, ["web"]),
+    ],
+)
+def test_up_without_a_name_takes_processes_only_after_the_dashes(
+    line: str, name: str | None, named: list[str]
+):
+    args = wt.build_parser().parse_args(line.split())
+    args.argv = line.split()
 
-    assert state.containing(Path(inner.path) / "src") is inner
-    assert state.containing(Path(outer.path)) is outer
+    assert wt.split_name(args) == named
+    assert args.name == name
+
+
+@pytest.mark.parametrize(
+    ("argv", "status", "started"),
+    [
+        (["up"], "Completed", ["redis"]),
+        (["up", "--", "migrate"], "Completed", ["redis", "migrate"]),
+        (["up"], "Disabled", ["redis", "migrate"]),
+    ],
+)
+def test_up_runs_a_finished_job_again_only_when_named(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    argv: list[str],
+    status: str,
+    started: list[str],
+):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    record = record_at(tmp_path)
+    Path(record.path).mkdir(parents=True)
+    (Path(record.path) / ".wt.toml").write_text(
+        '[stack]\nprocesses = ["redis", "migrate"]\noneshot = ["migrate"]\n'
+    )
+    save(record)
+    calls: list[str] = []
+    job = {"name": "migrate", "status": status, "exit_code": 0}
+
+    def process_compose(record: wt.Record, *args: str):
+        calls.append(args[-1])
+        if args[-1] == "migrate":
+            job["status"] = "Completed"
+        return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+    def processes(record: wt.Record, *, strict: bool = False):
+        return [{"name": "redis", "status": "Running"}, job]
+
+    monkeypatch.setattr(wt, "processes", processes)
+    monkeypatch.setattr(wt, "process_compose", process_compose)
+    monkeypatch.setattr(wt, "free_shared_memory", ignore)
+    monkeypatch.setattr(wt, "print_worktrees", ignore)
+    args = wt.build_parser().parse_args(argv)
+    args.argv = argv
+    args.repo, args.directory = tmp_path / "app", Path(record.path).resolve()
+
+    wt.cmd_up(args)
+
+    assert calls == started
+
+
+def test_containing_ignores_worktrees_of_other_repos(tmp_path: Path):
+    real = tmp_path / "real"
+    real.mkdir()
+    (tmp_path / "app-wt").symlink_to(real)
+    record = record_at(tmp_path, path=str(tmp_path / "app-wt/feat-x"))
+    state = wt.State(worktrees={record.path: record}, repos={})
+    inside = (real / "feat-x" / "vendor").resolve()
+
+    assert state.containing(tmp_path / "app", inside) is record
+    with pytest.raises(wt.WtError, match="isn't in a wt worktree"):
+        state.containing(inside, inside)
 
 
 @pytest.mark.parametrize("answers", [[None, [{"name": "web"}]], [None]])
@@ -672,6 +750,10 @@ def test_up_failure_points_at_the_dependency_that_failed():
         "postgres stopped; postgres-init failed: see `wt logs sentry postgres-init`"
     )
     assert culprit == "postgres-init"
+
+    # A process that ran and failed itself isn't blamed on another one.
+    procs["redis"] = {"name": "redis", "status": "Completed", "exit_code": 1}
+    assert wt.up_failure("sentry", ["redis"], procs)[1] == "redis"
 
 
 def parse_rex(*argv: str) -> argparse.Namespace:

@@ -11,6 +11,7 @@ another.
 Typical use:
   wt new feat/some-branch --json     create worktree feat-some-branch
   wt up feat-some-branch             start the stack's default processes, wait until they run
+  wt up -- web                       in a worktree: start its process web as well
   wt exec feat-some-branch -- make test
   wt rm feat-some-branch             close its Rex session, stop the stack, remove the worktree
 
@@ -76,7 +77,9 @@ these are the defaults:
   [stack]               # absent: no stack; `wt up` and `wt rex` have nothing to start
   start = "app.start -D"                       # wt appends the process names
   processes = []                               # started by every `wt up`
-  oneshot = []                                 # jobs `wt up` waits on until they exit with 0
+  oneshot = []                                 # jobs `wt up` waits on until they exit with 0;
+                                               # they run once per stack, beside a process
+                                               # that keeps running
   socket = ".direnv/.pc/process-compose.sock"  # where the process-compose server listens
 
 wt reads [git] from the main checkout and the rest from the worktree's own copy, falling back
@@ -94,6 +97,10 @@ State lives in $XDG_STATE_HOME/wt (default ~/.local/state/wt)."""
 
 
 class WtError(Exception):
+    pass
+
+
+class NoWorktree(WtError):
     pass
 
 
@@ -308,16 +315,15 @@ class State:
         for record in self.worktrees.values():
             if record.repo == str(repo) and record.name == name:
                 return record
-        raise WtError(f"no worktree {name!r} in {repo}; see `wt ls`")
+        raise NoWorktree(f"no worktree {name!r} in {repo}; see `wt ls`")
 
-    def containing(self, directory: Path) -> Record:
-        around = [
-            r for r in self.worktrees.values() if directory.is_relative_to(r.path)
-        ]
-        if not around:
-            raise WtError(f"{directory} isn't in a wt worktree; name one, see `wt ls`")
-        # The innermost: a repo cloned inside a worktree can have worktrees of its own.
-        return max(around, key=lambda r: len(r.path))
+    def containing(self, repo: Path, directory: Path) -> Record:
+        # The repo is checked too: another repo can be cloned inside a worktree.
+        for record in self.worktrees.values():
+            root = Path(record.path).resolve()
+            if record.repo == str(repo) and directory.is_relative_to(root):
+                return record
+        raise WtError(f"{directory} isn't in a wt worktree; name one, see `wt ls`")
 
 
 @contextlib.contextmanager
@@ -626,15 +632,16 @@ def process_outcome(process: dict[str, Any] | None, *, oneshot: bool = False) ->
 def up_failure(
     name: str, failed: list[str], procs: dict[str, dict[str, Any]]
 ) -> tuple[str, str]:
-    """Why `wt up` failed, and the process whose logs tell: the one that failed first,
-    often a dependency, such as a setup step that made the requested process skip."""
+    """Why `wt up` failed, and the process whose logs tell: one that ran and failed, which
+    is a dependency, such as a setup step, when the requested processes were skipped."""
+    ran = [p for p in failed if procs[p].get("status") != "Skipped"]
     others = [
         p for p, process in procs.items()
         if p not in failed and process_outcome(process) == "failed"
     ]  # fmt: skip
-    if not others:
+    if ran or not others:
         reason = f"{', '.join(failed)} stopped"
-        culprit = failed[0]
+        culprit = (ran or failed)[0]
     else:
         reason = f"{', '.join(failed)} stopped; {', '.join(others)} failed"
         culprit = others[0]
@@ -658,15 +665,22 @@ def free_shared_memory() -> None:
     if sys.platform != "darwin" or not shutil.which("ipcs"):
         return
     user = getpass.getuser()
-    for line in run(["ipcs", "-m", "-a"], check=False, quiet=True).stdout.splitlines():
+    listing = run(["ipcs", "-m", "-o", "-b", "-p"], check=False, quiet=True).stdout
+    for line in listing.splitlines():
         columns = line.split()
-        if len(columns) < 11 or columns[0] != "m" or columns[4] != user:
+        if len(columns) < 10 or columns[0] != "m":
             continue
-        attached, size, creator = columns[8:11]
-        # 56 bytes: Postgres's header, all it keeps in System V memory. The creator is
+        segment, _, mode, owner = columns[1:5]
+        # Counted from the end, as a group's name can contain spaces.
+        attached, size, creator, last_user = columns[-4:]
+        # Postgres's header: 56 bytes that only its owner may read. The processes are
         # checked too, as a server that is just starting hasn't attached yet.
-        if attached == "0" and size == "56" and not alive(int(creator)):
-            run(["ipcrm", "-m", columns[1]], check=False, quiet=True)
+        if (
+            (mode, owner, attached, size) == ("--rw-------", user, "0", "56")
+            and not alive(int(creator))
+            and (last_user == "0" or not alive(int(last_user)))
+        ):
+            run(["ipcrm", "-m", segment], check=False, quiet=True)
 
 
 def stop_stack(record: Record) -> None:
@@ -1022,18 +1036,21 @@ def named_record(args: argparse.Namespace) -> Record:
     """The worktree the command names, or the one it runs in."""
     state = read_state()
     if args.name is None:
-        return state.containing(args.directory)
+        return state.containing(args.repo, args.directory)
     return state.find(args.repo, args.name)
 
 
 def split_name(args: argparse.Namespace) -> list[str]:
-    """Set args.name when the first word is a worktree of the repo; return the rest."""
+    """Set args.name to the worktree that `wt up` names, if any; return the processes.
+
+    Without a name the processes stand after `--`, so that a process is never taken for a
+    worktree of the same name. argparse drops the `--`; the raw argv still has it.
+    """
     words = [w for w in (args.first, *args.rest) if w is not None]
-    names = {
-        r.name for r in read_state().worktrees.values() if r.repo == str(args.repo)
-    }
-    args.name = words[0] if words and words[0] in names else None
-    return words if args.name is None else words[1:]
+    argv: list[str] = args.argv
+    nameless = not words or ("--" in argv and argv[argv.index("--") + 1 :] == words)
+    args.name = None if nameless else words[0]
+    return words if nameless else words[1:]
 
 
 def cmd_info(args: argparse.Namespace) -> None:
@@ -1055,19 +1072,32 @@ def ready(record: Record) -> Record:
 
 def cmd_up(args: argparse.Namespace) -> None:
     named = split_name(args)
-    record = ready(named_record(args))
+    try:
+        record = ready(named_record(args))
+    except NoWorktree as error:
+        raise WtError(
+            f"{error}. To start a process of the current worktree: wt up -- {args.name}"
+        ) from None
     stack = stack_config(record)
     defaults = () if args.only else stack.processes
     wanted = list(dict.fromkeys([*defaults, *named]))
     if not wanted:
         raise WtError("name the processes to start, or set stack.processes")
     path = Path(record.path)
-    if processes(record) is None:
-        free_shared_memory()
+    free_shared_memory()
+    running = processes(record)
+    if running is None:
         log(f"Starting {', '.join(wanted)} in {path}")
         run(exec_argv(str(path), [*shlex.split(stack.start), *wanted]), cwd=path)
     else:
+        # A one-shot job of stack.processes runs once per stack, unless it is named.
+        ran = {
+            p["name"] for p in running
+            if p["name"] in stack.oneshot and process_outcome(p, oneshot=True) == "done"
+        }  # fmt: skip
         for process in wanted:
+            if process in ran and process not in named:
+                continue
             result = process_compose(record, "process", "start", process)
             if result.returncode != 0 and "already running" not in result.stderr:
                 raise WtError(f"can't start {process}: {result.stderr.strip()}")
@@ -1454,7 +1484,9 @@ or null)."""
         """\
 Runs stack.start with stack.processes and the named processes, or starts the
 named processes in a running stack, then waits for process-compose's state and
-fails as soon as one of them stops. Processes with a readiness probe are Running
+fails as soon as one of them stops. In a worktree, leave out NAME and put the
+processes after `--`: wt up -- web. In a running stack, a finished job of
+stack.oneshot runs again only when it is named. Processes with a readiness probe are Running
 once they answer; for the others, Running means only that they started.
 Process names are those in `process-compose process list`.""",
         with_json=True,

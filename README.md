@@ -70,7 +70,7 @@ Use `wt` only on branches whose authors you'd let run code on your machine. To r
 | --- | --- |
 | `wt new BRANCH` | Create a worktree: check out or create the branch, assign ports, install. A local branch that is only behind its remote moves forward. Rolls back on failure. |
 | `wt ls [--all]`, `wt info [NAME]` | Describe worktrees: path, branch, ports, start commit, stack state, Rex session. |
-| `wt up [NAME] [PROCESS...]` | Start the stack's default processes and the named ones (`--only`: just the named), and wait until they run; fail fast when one stops, with the end of its logs. |
+| `wt up [NAME] [PROCESS...]`, `wt up -- PROCESS...` | Start the stack's default processes and the named ones (`--only`: just the named), and wait until they run; fail fast when one stops, with the end of its logs. |
 | `wt down [NAME]`, `wt logs [NAME] PROCESS` | Stop the stack; read a process's logs. |
 | `wt exec [NAME] -- COMMAND` | Run a command in the worktree's directory and environment. |
 | `wt rm NAME [--force]` | If the worktree is clean, close its Rex session, stop its stack, and remove it. |
