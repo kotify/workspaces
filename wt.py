@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import fcntl
+import getpass
 import hashlib
 import json
 import os
@@ -75,6 +76,7 @@ these are the defaults:
   [stack]               # absent: no stack; `wt up` and `wt rex` have nothing to start
   start = "app.start -D"                       # wt appends the process names
   processes = []                               # started by every `wt up`
+  oneshot = []                                 # jobs `wt up` waits on until they exit with 0
   socket = ".direnv/.pc/process-compose.sock"  # where the process-compose server listens
 
 wt reads [git] from the main checkout and the rest from the worktree's own copy, falling back
@@ -149,6 +151,7 @@ class PortsConfig:
 class StackConfig:
     start: str = "app.start -D"
     processes: tuple[str, ...] = ()
+    oneshot: tuple[str, ...] = ()
     socket: str = ".direnv/.pc/process-compose.sock"
 
 
@@ -191,7 +194,11 @@ def parse_config(text: str) -> Config:
     git = _section(raw, "git", {"remote": str, "base": str, "fetch": bool}) or {}
     install = _section(raw, "install", {"command": str}) or {}
     ports = _section(raw, "ports", {"var": str, "block": int})
-    stack = _section(raw, "stack", {"start": str, "processes": list, "socket": str})
+    stack = _section(
+        raw,
+        "stack",
+        {"start": str, "processes": list, "oneshot": list, "socket": str},
+    )
     if ports is not None:
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", ports.get("var", "X")):
             raise WtError(f"{CONFIG_FILE}: ports.var must be a variable name")
@@ -200,12 +207,15 @@ def parse_config(text: str) -> Config:
     stack_config = None
     if stack is not None:
         processes: list[Any] = stack.get("processes", [])
-        if not all(isinstance(p, str) for p in processes):
-            raise WtError(f"{CONFIG_FILE}: stack.processes must be a list of names")
+        oneshot: list[Any] = stack.get("oneshot", [])
+        for key, names in (("processes", processes), ("oneshot", oneshot)):
+            if not all(isinstance(name, str) for name in names):
+                raise WtError(f"{CONFIG_FILE}: stack.{key} must be a list of names")
         defaults = StackConfig()
         stack_config = StackConfig(
             start=stack.get("start", defaults.start),
             processes=tuple(processes),
+            oneshot=tuple(oneshot),
             socket=stack.get("socket", defaults.socket),
         )
     return Config(
@@ -272,6 +282,11 @@ class Record:
     def label(self) -> str:
         return f"{self.repo_name}:{self.name}"
 
+    @property
+    def ports(self) -> range:
+        base = self.base_port or 0
+        return range(base, base + self.port_block)
+
     def config(self) -> Config:
         return load_config(Path(self.path), Path(self.repo))
 
@@ -294,6 +309,15 @@ class State:
             if record.repo == str(repo) and record.name == name:
                 return record
         raise WtError(f"no worktree {name!r} in {repo}; see `wt ls`")
+
+    def containing(self, directory: Path) -> Record:
+        around = [
+            r for r in self.worktrees.values() if directory.is_relative_to(r.path)
+        ]
+        if not around:
+            raise WtError(f"{directory} isn't in a wt worktree; name one, see `wt ls`")
+        # The innermost: a repo cloned inside a worktree can have worktrees of its own.
+        return max(around, key=lambda r: len(r.path))
 
 
 @contextlib.contextmanager
@@ -582,7 +606,7 @@ def process_state(process: dict[str, Any]) -> str:
     return status
 
 
-def process_outcome(process: dict[str, Any] | None) -> str:
+def process_outcome(process: dict[str, Any] | None, *, oneshot: bool = False) -> str:
     """done, failed, or pending, for a process that `wt up` waits on."""
     if process is None:
         return "pending"
@@ -592,36 +616,82 @@ def process_outcome(process: dict[str, Any] | None) -> str:
     if state in FAILED_STATES or (stopped and process.get("exit_code")):
         return "failed"
     # A one-shot process, such as a migration, is done once it exits cleanly.
-    return "done" if state in ("Running", "Completed") else "pending"
+    return (
+        "done"
+        if state == "Completed" or (state == "Running" and not oneshot)
+        else "pending"
+    )
 
 
-def up_failure(name: str, failed: list[str], procs: dict[str, dict[str, Any]]) -> str:
-    """Why `wt up` failed, pointing at the logs of the process that failed first: often
-    a dependency, such as a setup step that made the requested process skip."""
+def up_failure(
+    name: str, failed: list[str], procs: dict[str, dict[str, Any]]
+) -> tuple[str, str]:
+    """Why `wt up` failed, and the process whose logs tell: the one that failed first,
+    often a dependency, such as a setup step that made the requested process skip."""
     others = [
         p for p, process in procs.items()
         if p not in failed and process_outcome(process) == "failed"
     ]  # fmt: skip
     if not others:
-        return f"{', '.join(failed)} stopped; see `wt logs {name} {failed[0]}`"
-    return (
-        f"{', '.join(failed)} stopped; {', '.join(others)} failed: "
-        f"see `wt logs {name} {others[0]}`"
-    )
+        reason = f"{', '.join(failed)} stopped"
+        culprit = failed[0]
+    else:
+        reason = f"{', '.join(failed)} stopped; {', '.join(others)} failed"
+        culprit = others[0]
+    return f"{reason}: see `wt logs {name} {culprit}`", culprit
+
+
+def last_logs(record: Record, process: str) -> str:
+    """The end of a failed process's logs, or nothing when they can't be read."""
+    result = process_compose(record, "process", "logs", process, "--tail", "10")
+    if result.returncode != 0 or not result.stdout.strip():
+        return ""
+    return f"\nLast lines of {process}:\n{result.stdout.rstrip()}"
+
+
+def free_shared_memory() -> None:
+    """Remove the shared memory that killed Postgres servers left behind.
+
+    macOS allows 32 segments by default. A Postgres server holds one while it runs, and one
+    that is killed never frees it, so after enough stacks no new Postgres starts.
+    """
+    if sys.platform != "darwin" or not shutil.which("ipcs"):
+        return
+    user = getpass.getuser()
+    for line in run(["ipcs", "-m", "-a"], check=False, quiet=True).stdout.splitlines():
+        columns = line.split()
+        if len(columns) < 11 or columns[0] != "m" or columns[4] != user:
+            continue
+        attached, size, creator = columns[8:11]
+        # 56 bytes: Postgres's header, all it keeps in System V memory. The creator is
+        # checked too, as a server that is just starting hasn't attached yet.
+        if attached == "0" and size == "56" and not alive(int(creator)):
+            run(["ipcrm", "-m", columns[1]], check=False, quiet=True)
 
 
 def stop_stack(record: Record) -> None:
-    if processes(record, strict=True) is None:
-        return
-    log(f"Stopping the stack in {record.path}")
-    process_compose(record, "down")
-    # Only a gone server counts as stopped; one that doesn't answer may still run.
-    for _ in range(60):
-        with contextlib.suppress(StackUnreachable):
-            if processes(record, strict=True) is None:
-                return
+    if processes(record, strict=True) is not None:
+        log(f"Stopping the stack in {record.path}")
+        process_compose(record, "down")
+        # Only a gone server counts as stopped; one that doesn't answer may still run.
+        for _ in range(60):
+            with contextlib.suppress(StackUnreachable):
+                if processes(record, strict=True) is None:
+                    break
+            time.sleep(1)
+        else:
+            raise WtError(f"the stack in {record.path} is still running after 60s")
+    # A process can outlive the server, for example a child of a dev server.
+    busy: list[int] = []
+    for _ in range(10):
+        busy = [p for p in record.ports if listening(p)]
+        if not busy:
+            return
         time.sleep(1)
-    raise WtError(f"the stack in {record.path} is still running after 60s")
+    log(
+        f"wt: something still listens on {', '.join(map(str, busy))} in {record.label}'s "
+        f"port block; find it with `lsof -nP -iTCP:{busy[0]} -sTCP:LISTEN`"
+    )
 
 
 def stack_config(record: Record) -> StackConfig:
@@ -832,16 +902,21 @@ def create(
             == 0
         )
 
-    if has_ref(f"refs/heads/{record.branch}"):
+    upstream = f"{remote}/{record.branch}"
+    is_local = has_ref(f"refs/heads/{record.branch}")
+    is_remote = has_ref(f"refs/remotes/{upstream}")
+    if is_local:
         add = [record.branch]
-    elif has_ref(f"refs/remotes/{remote}/{record.branch}"):
-        add = ["--track", "-b", record.branch, f"{remote}/{record.branch}"]
+    elif is_remote:
+        add = ["--track", "-b", record.branch, upstream]
         record.created_branch = True
     else:
         add = ["--no-track", "-b", record.branch, base]
         record.created_branch = True
     path.parent.mkdir(parents=True, exist_ok=True)
     with repo_lock(repo):
+        if is_local and is_remote:
+            catch_up(repo, record.branch, upstream)
         run(["git", "-C", str(repo), "worktree", "add", "--quiet", str(path), *add])
     record.start_commit = run(
         ["git", "-C", str(path), "rev-parse", "HEAD"], quiet=True
@@ -889,6 +964,28 @@ def create(
         state.worktrees[record.path] = record
 
 
+def catch_up(repo: Path, branch: str, upstream: str) -> None:
+    """Fast-forward an existing local branch, so nobody works on an outdated copy of it."""
+    local, remote = f"refs/heads/{branch}", f"refs/remotes/{upstream}"
+    counts = run(
+        [
+            "git", "-C", str(repo), "rev-list", "--left-right", "--count",
+            f"{local}...{remote}",
+        ],
+        quiet=True,
+    ).stdout.split()  # fmt: skip
+    ahead, behind = map(int, counts)
+    if behind and ahead:
+        log(
+            f"wt: {branch} and {upstream} have diverged: {ahead} commits only local, "
+            f"{behind} only on the remote; the worktree has the local ones"
+        )
+    elif behind:
+        log(f"Moving {branch} {behind} commits forward to {upstream}")
+        # Refuses a branch that is checked out, like the `worktree add` that follows.
+        run(["git", "-C", str(repo), "fetch", "--quiet", ".", f"{remote}:{local}"])
+
+
 def rollback(record: Record) -> None:
     repo, path = Path(record.repo), Path(record.path)
     with repo_lock(repo):
@@ -921,13 +1018,34 @@ def cmd_ls(args: argparse.Namespace) -> None:
     print_worktrees(records, as_json=args.json, all_repos=args.all)
 
 
+def named_record(args: argparse.Namespace) -> Record:
+    """The worktree the command names, or the one it runs in."""
+    state = read_state()
+    if args.name is None:
+        return state.containing(args.directory)
+    return state.find(args.repo, args.name)
+
+
+def split_name(args: argparse.Namespace) -> list[str]:
+    """Set args.name when the first word is a worktree of the repo; return the rest."""
+    words = [w for w in (args.first, *args.rest) if w is not None]
+    names = {
+        r.name for r in read_state().worktrees.values() if r.repo == str(args.repo)
+    }
+    args.name = words[0] if words and words[0] in names else None
+    return words if args.name is None else words[1:]
+
+
 def cmd_info(args: argparse.Namespace) -> None:
-    record = read_state().find(args.repo, args.name)
+    record = named_record(args)
     print_worktrees([record], as_json=args.json, all_repos=False)
 
 
 def ready_record(repo: Path, name: str) -> Record:
-    record = read_state().find(repo, name)
+    return ready(read_state().find(repo, name))
+
+
+def ready(record: Record) -> Record:
     if record.status != "ready":
         raise WtError(
             f"{record.label} is still {record.status}; if its `wt new` stopped, `wt rm` it"
@@ -936,14 +1054,16 @@ def ready_record(repo: Path, name: str) -> Record:
 
 
 def cmd_up(args: argparse.Namespace) -> None:
-    record = ready_record(args.repo, args.name)
+    named = split_name(args)
+    record = ready(named_record(args))
     stack = stack_config(record)
     defaults = () if args.only else stack.processes
-    wanted = list(dict.fromkeys([*defaults, *args.processes]))
+    wanted = list(dict.fromkeys([*defaults, *named]))
     if not wanted:
         raise WtError("name the processes to start, or set stack.processes")
     path = Path(record.path)
     if processes(record) is None:
+        free_shared_memory()
         log(f"Starting {', '.join(wanted)} in {path}")
         run(exec_argv(str(path), [*shlex.split(stack.start), *wanted]), cwd=path)
     else:
@@ -954,13 +1074,30 @@ def cmd_up(args: argparse.Namespace) -> None:
 
     # Waits for process-compose's own state: readiness probes where the repo defines them,
     # otherwise only that the process runs.
-    deadline = time.monotonic() + args.timeout
+    started = time.monotonic()
+    deadline = started + args.timeout
     while True:
-        procs = {p["name"]: p for p in processes(record) or []}
-        outcomes = {p: process_outcome(procs.get(p)) for p in wanted}
+        try:
+            listed = processes(record, strict=True)
+            answered = True
+        except StackUnreachable:
+            listed, answered = None, False
+        procs = {p["name"]: p for p in listed or []}
+        outcomes = {
+            p: process_outcome(procs.get(p), oneshot=p in stack.oneshot) for p in wanted
+        }
         failed = [p for p in wanted if outcomes[p] == "failed"]
         if failed:
-            raise WtError(up_failure(record.name, failed, procs))
+            reason, culprit = up_failure(record.name, failed, procs)
+            raise WtError(reason + last_logs(record, culprit))
+        # The server lists every process of the stack soon after it starts.
+        missing = [p for p in wanted if p not in procs]
+        if answered and missing and time.monotonic() - started > min(10, args.timeout):
+            raise WtError(
+                f"the stack in {path} stopped right after it started"
+                if listed is None
+                else f"the stack has no process {', '.join(missing)}"
+            )
         pending = [p for p in wanted if outcomes[p] == "pending"]
         if not pending:
             break
@@ -978,18 +1115,20 @@ def cmd_up(args: argparse.Namespace) -> None:
 
 
 def cmd_down(args: argparse.Namespace) -> None:
-    record = read_state().find(args.repo, args.name)
+    record = named_record(args)
     stack_config(record)
     stop_stack(record)
 
 
 def cmd_logs(args: argparse.Namespace) -> None:
-    record = read_state().find(args.repo, args.name)
+    args.name = args.first if args.process else None
+    process = args.process or args.first
+    record = named_record(args)
     stack_config(record)
     if processes(record) is None:
         raise WtError(f"the stack in {record.path} isn't running")
     result = process_compose(
-        record, "process", "logs", args.process, "--tail", str(args.tail)
+        record, "process", "logs", process, "--tail", str(args.tail)
     )
     sys.stdout.write(result.stdout)
     if result.returncode != 0:
@@ -1018,10 +1157,12 @@ def rex_agent_command(args: argparse.Namespace) -> list[str]:
 
 
 def cmd_exec(args: argparse.Namespace) -> None:
-    record = ready_record(args.repo, args.name)
-    command = strip_dashes(args.command)
+    # Without a name, the words start with "--".
+    args.name = None if args.words[:1] == ["--"] else next(iter(args.words), None)
+    command = strip_dashes(args.words if args.name is None else args.words[1:])
     if not command:
-        raise WtError("pass a command: wt exec NAME -- COMMAND")
+        raise WtError("pass a command: wt exec [NAME] -- COMMAND")
+    record = ready(named_record(args))
     argv = exec_argv(record.path, command)
     os.chdir(record.path)
     try:
@@ -1266,7 +1407,8 @@ def build_parser() -> argparse.ArgumentParser:
         cmd_new,
         "create a worktree for a branch",
         f"""\
-Fetches the remote, then checks out the local branch, tracks REMOTE/BRANCH, or
+Fetches the remote, then checks out the local branch, moved forward when it is only
+behind REMOTE/BRANCH, tracks REMOTE/BRANCH, or
 creates BRANCH from --base (default: git.base, else the remote's default branch).
 With [ports], copies the main checkout's .envrc with the next free port block and
 checks the effective value. Then runs `direnv allow` and install.command.
@@ -1292,6 +1434,7 @@ whose authors you'd let run code on this machine.""",
         help="skip install.command",
     )
 
+    name_help = "default: the worktree of the current directory"
     describe_help = """\
 JSON fields: name, repo, path, branch, status (creating or ready), base_port
 (null without [ports]; the repo's ports are base_port + offsets inside the block),
@@ -1302,7 +1445,7 @@ or null)."""
     ls = add("ls", cmd_ls, "list worktrees", describe_help, with_json=True)
     ls.add_argument("--all", action="store_true", help="include every repo")
     info = add("info", cmd_info, "describe a worktree", describe_help, with_json=True)
-    info.add_argument("name")
+    info.add_argument("name", nargs="?", help=name_help)
 
     up = add(
         "up",
@@ -1316,18 +1459,25 @@ once they answer; for the others, Running means only that they started.
 Process names are those in `process-compose process list`.""",
         with_json=True,
     )
-    up.add_argument("name")
-    up.add_argument("processes", nargs="*", help="processes beyond stack.processes")
+    # Two arguments, so options can stand between the name and the processes.
+    up.add_argument("first", nargs="?", metavar="NAME", help=name_help)
+    up.add_argument(
+        "rest",
+        nargs="*",
+        metavar="PROCESS",
+        help="processes beyond stack.processes",
+    )
     up.add_argument(
         "--only", action="store_true", help="start only the named processes"
     )
     up.add_argument("--timeout", type=int, default=300, help="seconds to wait")
 
-    add("down", cmd_down, "stop the stack").add_argument("name")
+    down = add("down", cmd_down, "stop the stack")
+    down.add_argument("name", nargs="?", help=name_help)
 
     logs = add("logs", cmd_logs, "print a process's recent logs")
-    logs.add_argument("name")
-    logs.add_argument("process")
+    logs.add_argument("first", metavar="[NAME]", help=name_help)
+    logs.add_argument("process", nargs="?", metavar="PROCESS")
     logs.add_argument("--tail", type=int, default=200)
 
     exec_ = add(
@@ -1336,10 +1486,15 @@ Process names are those in `process-compose process list`.""",
         "run a command in a worktree",
         """\
 Runs COMMAND in the worktree's directory and, when it has an .envrc, its direnv
-environment, and exits with its status. Example: wt exec feat-x -- make test""",
+environment, and exits with its status. Without NAME, runs it in the worktree of
+the current directory. Example: wt exec feat-x -- make test""",
     )
-    exec_.add_argument("name")
-    exec_.add_argument("command", nargs=argparse.REMAINDER, help="-- COMMAND")
+    exec_.add_argument(
+        "words",
+        nargs=argparse.REMAINDER,
+        metavar="[NAME] -- COMMAND",
+        help="the worktree and the command to run in it",
+    )
 
     rex_ = add(
         "rex",
@@ -1414,6 +1569,7 @@ def main() -> None:
             repo_free = args.directory is None
         directory = Path(args.directory or ".").resolve()
         args.repo = None if repo_free else main_checkout(directory)
+        args.directory = directory
         args.handler(args)
     except WtError as error:
         sys.exit(f"wt: {error}")

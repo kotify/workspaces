@@ -473,6 +473,188 @@ def test_process_outcome(process: dict[str, Any] | None, outcome: str):
     assert wt.process_outcome(process) == outcome
 
 
+@pytest.mark.parametrize(
+    ("process", "outcome"),
+    [
+        ({"status": "Running", "is_ready": "-", "has_ready_probe": False}, "pending"),
+        ({"status": "Completed", "exit_code": 0}, "done"),
+        ({"status": "Completed", "exit_code": 1}, "failed"),
+    ],
+)
+def test_oneshot_is_done_when_it_exits(process: dict[str, Any], outcome: str):
+    assert wt.process_outcome(process, oneshot=True) == outcome
+
+
+IPCS = """\
+IPC status from <running system> as of Thu Dec 24 18:43:48 EET 2026
+T     ID     KEY        MODE       OWNER    GROUP  CREATOR   CGROUP NATTCH  SEGSZ  CPID  LPID   ATIME    DTIME    CTIME
+Shared Memory:
+m 1 0x2cd6ab65 --rw------- me staff me staff 0 56 100 41697 14:13:04 14:13:04 7:53:28
+m 2 0x2cd6ab66 --rw------- me staff me staff 6 56 100 41697 14:13:04 14:13:04 7:53:28
+m 3 0x2cd6ab67 --rw------- me staff me staff 0 56 200 0 no-entry no-entry 7:53:28
+m 4 0x2cd6ab68 --rw------- me staff me staff 0 4096 100 0 no-entry no-entry 7:53:28
+m 5 0x2cd6ab69 --rw------- you staff you staff 0 56 100 0 no-entry no-entry 7:53:28
+"""
+
+
+def test_free_shared_memory_removes_only_what_dead_postgres_servers_left(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    removed: list[str] = []
+
+    def run(args: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        if args[0] == "ipcrm":
+            removed.append(args[-1])
+        return subprocess.CompletedProcess(args, 0, stdout=IPCS, stderr="")
+
+    monkeypatch.setattr(wt.sys, "platform", "darwin")
+    monkeypatch.setattr(wt.shutil, "which", lambda name: name)  # pyright: ignore
+    monkeypatch.setattr(wt.getpass, "getuser", lambda: "me")
+    monkeypatch.setattr(wt, "alive", lambda pid: pid == 200)  # pyright: ignore
+    monkeypatch.setattr(wt, "run", run)
+
+    wt.free_shared_memory()
+
+    assert removed == ["1"]
+
+
+def up(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    listed: list[dict[str, Any]] | wt.StackUnreachable | None,
+) -> None:
+    """`wt up --only db` in a stack that lists these processes after its start."""
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    record = record_at(tmp_path)
+    Path(record.path).mkdir(parents=True)
+    (Path(record.path) / ".wt.toml").write_text('[stack]\noneshot = ["db"]\n')
+    save(record)
+    answers = [None]
+    clock = iter(range(1000))
+
+    def processes(record: wt.Record, *, strict: bool = False):
+        if answers:
+            return answers.pop()
+        if isinstance(listed, wt.StackUnreachable):
+            raise listed
+        return listed
+
+    def process_compose(record: wt.Record, *args: str):
+        return subprocess.CompletedProcess(args, 0, stdout="no space left\n", stderr="")
+
+    monkeypatch.setattr(wt, "processes", processes)
+    monkeypatch.setattr(wt, "process_compose", process_compose)
+    monkeypatch.setattr(wt, "free_shared_memory", ignore)
+    monkeypatch.setattr(wt, "run", ignore)
+    monkeypatch.setattr(wt.time, "sleep", ignore)
+    monkeypatch.setattr(wt.time, "monotonic", lambda: next(clock))
+    wt.cmd_up(
+        argparse.Namespace(
+            repo=tmp_path / "app",
+            directory=Path(record.path),
+            first="db",
+            rest=[],
+            only=True,
+            timeout=300,
+            json=True,
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ("listed", "error"),
+    [
+        (None, "stopped right after it started"),
+        ([{"name": "redis", "status": "Running"}], "no process db"),
+        ([{"name": "db", "status": "Running"}], "not ready after 300s"),
+        ([{"name": "db", "status": "Completed", "exit_code": 1}], "no space left"),
+    ],
+)
+def test_up_says_why_it_failed(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    listed: list[dict[str, Any]] | None,
+    error: str,
+):
+    with pytest.raises(wt.WtError, match=error):
+        up(monkeypatch, tmp_path, listed)
+
+
+@pytest.mark.parametrize(
+    ("line", "first", "rest"),
+    [
+        ("up", None, []),
+        ("up feat-x", "feat-x", []),
+        ("up feat-x web db", "feat-x", ["web", "db"]),
+        ("up feat-x --only web", "feat-x", ["web"]),
+        ("up feat-x --timeout 5 web", "feat-x", ["web"]),
+        ("up --only web", "web", []),
+        ("up web --only", "web", []),
+    ],
+)
+def test_up_takes_options_between_the_name_and_the_processes(
+    line: str, first: str | None, rest: list[str]
+):
+    args = wt.build_parser().parse_args(line.split())
+
+    assert (args.first, args.rest) == (first, rest)
+
+
+@pytest.mark.parametrize(
+    ("line", "first", "process"),
+    [
+        ("logs web", "web", None),
+        ("logs feat-x web --tail 5", "feat-x", "web"),
+        ("logs feat-x --tail 5 web", "feat-x", "web"),
+        ("logs --tail 5 web", "web", None),
+    ],
+)
+def test_logs_takes_options_between_the_name_and_the_process(
+    line: str, first: str, process: str | None
+):
+    args = wt.build_parser().parse_args(line.split())
+
+    assert (args.first, args.process) == (first, process)
+
+
+def test_up_keeps_waiting_for_a_server_that_does_not_answer(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    with pytest.raises(wt.WtError, match="not ready after 300s"):
+        up(monkeypatch, tmp_path, wt.StackUnreachable("EOF"))
+
+
+def test_containing_finds_the_innermost_worktree(tmp_path: Path):
+    outer = record_at(tmp_path)
+    inner = record_at(tmp_path, name="inner", path=f"{outer.path}/lib-wt/inner")
+    state = wt.State(worktrees={r.path: r for r in (outer, inner)}, repos={})
+
+    assert state.containing(Path(inner.path) / "src") is inner
+    assert state.containing(Path(outer.path)) is outer
+
+
+@pytest.mark.parametrize("answers", [[None, [{"name": "web"}]], [None]])
+def test_stop_stack_names_ports_that_are_still_in_use(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    answers: list[list[dict[str, Any]] | None],
+):
+    answers = [*answers]
+
+    def processes(record: wt.Record, *, strict: bool = False):
+        return answers.pop()
+
+    monkeypatch.setattr(wt, "processes", processes)
+    monkeypatch.setattr(wt, "process_compose", ignore)
+    monkeypatch.setattr(wt.time, "sleep", ignore)
+    monkeypatch.setattr(wt, "listening", lambda port: port == 8305)  # pyright: ignore
+
+    wt.stop_stack(record_at(tmp_path, base_port=8300, port_block=10))
+
+    assert "still listens on 8305" in capsys.readouterr().err
+
+
 def test_up_failure_points_at_the_dependency_that_failed():
     procs = {
         "postgres": {"name": "postgres", "status": "Skipped"},
@@ -484,11 +666,12 @@ def test_up_failure_points_at_the_dependency_that_failed():
         "redis": {"name": "redis", "status": "Running", "is_ready": "Ready"},
     }
 
-    message = wt.up_failure("sentry", ["postgres"], procs)
+    message, culprit = wt.up_failure("sentry", ["postgres"], procs)
 
     assert message == (
         "postgres stopped; postgres-init failed: see `wt logs sentry postgres-init`"
     )
+    assert culprit == "postgres-init"
 
 
 def parse_rex(*argv: str) -> argparse.Namespace:

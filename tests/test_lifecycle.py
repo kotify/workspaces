@@ -205,3 +205,46 @@ def test_rm_forgets_a_worktree_deleted_by_hand(tmp_path: Path, env: dict[str, st
     wt(env, repo, "rm", "feat-x")
 
     wt(env, repo, "new", "feat/x")
+
+
+def test_commands_default_to_the_worktree_they_run_in(
+    tmp_path: Path, env: dict[str, str]
+):
+    repo = make_repo(tmp_path, env, config=CONFIG)
+    [created] = json.loads(wt(env, repo, "new", "feat/x", "--json").stdout)
+    inside = Path(created["path"]) / "sub"
+    inside.mkdir()
+
+    ran = wt(env, inside, "exec", "--", "sh", "-c", 'echo "$APP_PORT" "$1"', "sh", "--")
+    [info] = json.loads(wt(env, inside, "info", "--json").stdout)
+    outside = wt(env, repo, "exec", "--", "true", check=False)
+
+    assert ran.stdout.split() == ["20300", "--"]
+    assert info["name"] == "feat-x"
+    assert "isn't in a wt worktree" in outside.stderr
+
+    typo = wt(env, inside, "logs", "fet-x", "web", check=False)
+    assert "no worktree 'fet-x'" in typo.stderr
+
+
+def test_new_moves_a_local_branch_forward_to_its_remote(
+    tmp_path: Path, env: dict[str, str]
+):
+    repo = make_repo(tmp_path, env, config=None)
+    seed = tmp_path / "seed"
+    git(env, seed, "push", "--quiet", "origin", "main:behind", "main:diverged")
+    git(env, repo, "fetch", "--quiet")
+    git(env, repo, "branch", "behind", "origin/behind")
+    git(env, repo, "checkout", "--quiet", "-b", "diverged", "origin/diverged")
+    git(env, repo, "commit", "--quiet", "--allow-empty", "-m", "local")
+    local = git(env, repo, "rev-parse", "HEAD")
+    git(env, repo, "checkout", "--quiet", "main")
+    git(env, seed, "commit", "--quiet", "--allow-empty", "-m", "remote")
+    git(env, seed, "push", "--quiet", "origin", "main:behind", "main:diverged")
+
+    behind = json.loads(wt(env, repo, "new", "behind", "--json").stdout)
+    diverged = wt(env, repo, "new", "diverged", "--json")
+
+    assert behind[0]["start_commit"] == git(env, seed, "rev-parse", "HEAD")
+    assert json.loads(diverged.stdout)[0]["start_commit"] == local
+    assert "have diverged: 1 commits only local, 1 only" in diverged.stderr
