@@ -43,7 +43,8 @@ block = 100                     # the repo's ports must stay within base .. base
 
 [stack]
 start = "app.start -D"          # starts process-compose detached; wt appends process names
-processes = ["postgres", "redis"]
+processes = ["postgres", "redis", "migrate"]
+oneshot = ["migrate"]           # jobs that `wt up` waits on until they exit with 0
 socket = ".direnv/.pc/process-compose.sock"
 ```
 
@@ -67,16 +68,16 @@ Use `wt` only on branches whose authors you'd let run code on your machine. To r
 
 | Command | What it does |
 | --- | --- |
-| `wt new BRANCH` | Create a worktree: check out or create the branch, assign ports, install. Rolls back on failure. |
-| `wt ls [--all]`, `wt info NAME` | Describe worktrees: path, branch, ports, start commit, stack state, Rex session. |
-| `wt up NAME [PROCESS...]` | Start the stack's default processes and the named ones (`--only`: just the named), and wait until they run; fail fast when one stops. |
-| `wt down NAME`, `wt logs NAME PROCESS` | Stop the stack; read a process's logs. |
-| `wt exec NAME -- COMMAND` | Run a command in the worktree's directory and environment. |
+| `wt new BRANCH` | Create a worktree: check out or create the branch, assign ports, install. A local branch that is only behind its remote moves forward. Rolls back on failure. |
+| `wt ls [--all]`, `wt info [NAME]` | Describe worktrees: path, branch, ports, start commit, stack state, Rex session. |
+| `wt up [NAME] [PROCESS...]`, `wt up -- PROCESS...` | Start the stack's default processes and the named ones (`--only`: just the named), and wait until they run; fail fast when one stops, with the end of its logs. |
+| `wt down [NAME]`, `wt logs [NAME] PROCESS` | Stop the stack; read a process's logs. |
+| `wt exec [NAME] -- COMMAND` | Run a command in the worktree's directory and environment. |
 | `wt rm NAME [--force]` | If the worktree is clean, close its Rex session, stop its stack, and remove it. |
 | `wt skill install`, `wt skill show NAME` | Install the agent skills `wt` ships; print a skill's guide. |
 | `wt rex NAME [-- COMMAND]` | Open the worktree in a [Rex](https://www.superlogical.com/rex) session, optionally with an agent. |
 
-`-C DIR` before the command acts on another repo. `--json` prints machine-readable output. `wt COMMAND --help` has the details.
+Without `[NAME]`, a command acts on the worktree of the current directory. `-C DIR` before the command acts on another repo. `--json` prints machine-readable output. `wt COMMAND --help` has the details.
 
 ## Agents
 
